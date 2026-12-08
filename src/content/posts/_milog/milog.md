@@ -11,110 +11,112 @@ tags:
   - security
   - bash
   - ebpf
-  - side-project
+  - observability
 description:
-  How MiLog monitors a small Linux server through its logs, host audits, and an eBPF probe, and how its alert volume went from about 380 a day to 141 by fixing dedup, baselines, and self-detection.
+  MiLog is an open-source monitor for small Linux servers. It reads nginx logs, audits the host for changes an attacker leaves behind, watches the kernel with eBPF, and sends one alert stream to Discord, Slack, Telegram or Matrix.
 ---
 
-I run a few side projects on one small VPS. Nothing fancy, a couple of web apps behind nginx, a backend or two in docker, and a database. Without anything watching it, the only way to know something went wrong was to SSH in and read the logs myself, usually after the fact.
+Most monitoring stacks are built for fleets: an agent on every host, a collector, a time-series database, a dashboard, a retention policy. That makes sense at fifty servers. On one VPS that runs a couple of apps behind nginx, the monitoring can end up heavier than the thing it monitors, so a lot of people skip it and just SSH in when something feels off.
 
-I did write about building a proper [observability pipeline with Grafana, Loki, and Promtail](/posts/observability-log-pipeline/) before. It's great, but for one small box it's a lot of moving parts: Loki, Promtail and Grafana all running on the same machine I'm trying to watch. I wanted something smaller. One file I can `curl` to the server, that reads the logs that are already there, and tells me on Discord when something looks wrong.
+[MiLog](https://github.com/chud-lori/milog) is aimed at that one box. The core is a single bash file installed as `/usr/local/bin/milog`. It reads the logs that are already on the server, checks the host for the kind of changes an attacker leaves behind, and can watch the kernel through an optional eBPF probe. Everything ends up in one alert stream on Discord, Slack, Telegram or Matrix.
 
-So in April I started [MiLog](https://github.com/chud-lori/milog). The first commits were literally "send a Discord message when there are too many 5xx" plus a cooldown so it doesn't spam. It grew from there.
+## Three layers
 
-## What it does now
+### Logs
 
-It's still a single bash file at its core (`/usr/local/bin/milog`), with a few optional Go binaries next to it for the parts bash is bad at. Roughly three layers:
+The log layer reads nginx access logs, and also journald, docker, or any plain text file. From nginx combined-format logs it counts requests per minute, 4xx and 5xx rates, slow requests and p95 latency per path. It also matches known exploit patterns: path traversal, `.env` probing, `wp-login.php` scanners, and similar.
 
-The log part reads nginx access logs (and journald, docker, or any text file) and watches request rate, status codes, slow requests, p95, and known exploit patterns like path traversal, `.env` probing, `wp-login.php` scanners and so on.
+![An exploit line in the log becoming a Discord alert](./frame-17.5.png)
 
-![An exploit line in the log turning into a Discord alert](./frame-17.5.png)
+A 5xx spike fires when the last minute crosses `THRESH_5XX_WARN` (default 5). An exploit match fires per app and category, for example `exploit:shop:traversal`.
 
-The host part runs periodic audits for the stuff an attacker touches after getting in: file integrity on things like `sshd_config`, `sudoers` and `authorized_keys`, new listening ports, new cron jobs or systemd units, new accounts, and a few rootkit heuristics.
+### Host
 
-The kernel part is an optional eBPF sidecar, `milog-probe`, with eight probes: process exec, outbound TCP connects, sensitive file opens, ptrace, kernel module loads, TCP retransmits, syscall rate, and BPF program loads. This is the part that catches things a log tail never sees, like nginx suddenly spawning `bash`.
+The host layer runs periodic audits that don't need any logs at all:
 
-![The probe catching a web worker starting a shell](./frame-34.5.png)
+- file integrity (FIM) on files like `sshd_config`, `sudoers` and every `authorized_keys`
+- persistence: new cron entries, systemd units and timers
+- listening ports
+- local accounts
+- rootkit heuristics
+- YARA scans for web shells
 
-Everything goes through one alert pipeline to Discord (or Slack, Telegram, Matrix). And if I want to look at things live, there's a terminal UI and a small read-only web dashboard.
+Each scanner keeps a baseline and reports drift from it. When the drift is in `authorized_keys`, the alert lists the fingerprints of keys that were added or removed instead of only saying the hash changed, so you can tell your own deploy key from someone else's without logging in.
 
-![Terminal UI and the web dashboard](./frame-41.8.png)
+### Kernel
 
-That's the pitch. Now the part I actually wanted to write about.
+`milog-probe` is an optional sidecar written in Go with eight eBPF programs: process exec, outbound TCP connects, opens of sensitive files, ptrace, kernel module loads, TCP retransmits, per-process syscall rate, and BPF program loads. This is the layer that sees what never reaches a log file, like an nginx worker starting a shell.
 
-## Reducing alert noise
+![The probe catching an nginx worker starting bash](./frame-34.5.png)
 
-In mid November I looked at the numbers properly for the first time. MiLog was sending around 380 alerts per day. Every day. My Discord channel was basically a wall of embeds that I had trained myself to scroll past, which is the exact opposite of what a monitor is for.
+The probe doesn't need kernel BTF. Its programs use fixed tracepoint offsets and read parent process details from `/proc`. `milog probe install-service` loads every program once before writing the systemd unit, so it won't install a unit that would only crash-loop on an unsupported kernel.
 
-![Alerts per day before and after the fixes](./alerts-per-day.png)
+## One alert pipeline
 
-It got worse. There's a file called `send_failures.log` where MiLog writes alerts it failed to deliver. It had 4,926 lines in it, and every single one was `discord 429`. Discord was rate limiting my webhook, so real alerts were being dropped, and nothing told me about it. The noise wasn't just annoying, it was actively hiding things.
+All three layers go through the same pipeline, and that's where most of the work in MiLog actually is. A monitor that sends too much gets muted, and then it's not a monitor anymore.
 
-So I went through the alerts one by one. Almost none of them were attacks. Most of them were my own stack alerting on itself.
+Every rule key has a cooldown (`ALERT_COOLDOWN`, default 300 s), so a minute-long 5xx storm is one alert instead of sixty. On top of that, a cross-rule fingerprint on `(ip, path)` stops one scanner request from firing both the exploit rule and the probe rule.
 
-### The same twelve things, every hour
+![A 5xx storm collapsing into one alert](./frame-26.5.png)
 
-When I grouped the alert log by rule, it was the same twelve or so conditions repeating 127 to 160 times each. Not 380 different events a day, just twelve problems that never got marked as "already told you".
+Audit drift is different from a log event because it stays true until someone deals with it. So each audit finding is tracked as a condition. It alerts once when it opens, again only if it changes or once per `ALERT_REMINDER_INTERVAL` (24 h by default), and once more as `Resolved:` when the check stops finding it. Without this, an hourly check would announce the same drift every hour.
 
-The cause was two settings that didn't match. The file integrity check runs every hour (3600 s). The dedup window that stops repeated alerts was 300 s. So by the time the next check ran, the dedup had long expired, and the same drift got announced again. Twelve stuck conditions times 24 hours is 288 alerts a day before anything else even happens.
-
-The real fix wasn't a bigger window. An audit finding is a condition, not an event. It's either open or resolved. So now MiLog alerts once when a condition opens and once when it clears, and stays quiet in between. While I was there I also made it hold alerts during a Discord rate limit and send them as one summary afterwards, instead of dropping them.
-
-### "authorized_keys MODIFIED"
-
-FIM said my `authorized_keys` changed. I checked the keys, they were all mine. So what changed?
-
-The trick that answered it: look at `ctime`, not `mtime`.
+When drift turns out to be a change you made on purpose, you accept that one item instead of re-baselining the whole scanner:
 
 ```bash
-stat -c 'mtime %y%nctime %z%natime %x' ~/.ssh/authorized_keys
+milog audit accept                                    # what is drifting, and the command for each
+milog audit accept fim /home/ubuntu/.ssh/authorized_keys
+milog audit accept ports tcp:443
 ```
 
-`mtime` can be faked with `touch -d`. `ctime` can't be set directly, it only moves when the content or permissions actually change. Both pointed to the day I added a deploy key for CI, weeks earlier. The `atime` was from a few minutes ago, which was MiLog itself reading the file to hash it.
+Webhooks also rate limit. When Discord answers with 429, MiLog holds the alerts and sends them as one summary once it can, instead of dropping them.
 
-The baseline it compared against was from August. I had changed the server since then, never re-baselined, and MiLog kept reporting my own finished work as drift for months. That's why there's now a `milog audit accept` command, and why the alert says what changed (which key was added) instead of just "the hash is different".
+On top of that there are silences (`milog silence <rule_or_glob> <duration>`), per-rule routing to different channels, and `on_alert` hook scripts. MiLog never blocks anything by itself, but a hook can pass the source IP of an exploit alert to fail2ban or an nftables set.
 
-### MiLog reading files, then reporting MiLog reading files
+## Not alerting on itself
 
-The file probe watches opens on sensitive paths. MiLog's own audit pass hashes `sshd_config` with `sha256sum` and parses `sudoers` with `awk`. So the probe saw a process reading `/etc/sudoers` and alerted. On itself. Every hour.
+A security monitor reads sensitive files as part of its job. The FIM pass hashes `sshd_config` with `sha256sum` and parses `sudoers` with `awk`. The file probe watches exactly those reads, so without special handling MiLog would report itself every time it runs.
 
-The lazy fix is to allowlist `sha256sum`, `awk` and `bash` by name. I didn't want that, because a process name is trivial to fake and those are exactly the tools an attacker would use to read the same files. Instead MiLog checks that the reader is running inside MiLog's own systemd unit (by cgroup), as a non-root user, opening the file read-only, with a real binary from `/usr/bin`. Anything else still alerts.
+The easy fix is to allowlist `sha256sum` and `awk` by process name. MiLog doesn't do that, because a process name is trivial to fake and those are the same tools an attacker would use. A read only counts as MiLog's own when all of these hold:
 
-That worked, except it didn't. On 27 November the server still had 141 alerts in 24 hours, and 81 of those were MiLog reading its own files. Turns out `sha256sum` and `awk` finish in milliseconds. By the time the Go side got the event and looked up `/proc/<pid>/cgroup`, the process was already gone, the lookup returned nothing, and the check failed closed. Correct behavior for a security tool, still annoying.
+- the process runs inside one of MiLog's own systemd units (checked by cgroup)
+- it is not root
+- it opens the file read-only
+- the binary is a known audit tool under `/usr/bin` or `/bin`
 
-The fix was to stop asking `/proc` after the fact and record the cgroup ID in the BPF program itself, at the moment of the `openat` call:
+Everything else still alerts, including the same read from another unit, from a login shell, or from a binary in `/tmp`.
+
+There's a catch with short-lived processes. `sha256sum` finishes in milliseconds, so by the time the Go side receives the event and looks up `/proc/<pid>/cgroup`, the process can already be gone. The probe handles it by recording the cgroup ID inside the BPF program at the moment of the `openat` call:
 
 ```c
 e->cgroup_id = bpf_get_current_cgroup_id();
 ```
 
-On cgroup v2 that ID is the inode number of the cgroup directory, so userspace can match it with a plain `stat` on `/sys/fs/cgroup/system.slice/milog.service`. I tested it in a container by moving a `sha256sum` into a fake milog cgroup: the process was gone by the time the event was read, the ID still matched, and no alert fired. That shipped today, so I don't have a day of real numbers yet.
+On cgroup v2, that ID is the inode number of the cgroup directory, so userspace matches it with a plain `stat` on the unit's directory under `/sys/fs/cgroup`. Nothing has to be looked up after the process exits.
 
-### Things that weren't attacks either
+## Looking at it live
 
-A few more that looked scary in Discord:
+Alerts are the main interface, but there are two ways to look at a server directly. `milog tui` is a terminal dashboard with per-app request rates, status classes and drill-downs. `milog-web` is a small read-only web UI with a live tail over server-sent events, bound to `127.0.0.1:8765` by default.
 
-- `wget` running as root, connecting to some AWS IP. That was Ubuntu's `motd-news`, which fetches news for the login banner. I just turned it off in `/etc/default/motd-news`.
-- A Next.js app making outbound HTTPS calls to a Google IP. That was Sentry, the error tracker the app is configured to use. Reverse DNS made it look like Google, resolving the actual Sentry ingest hostname on the box showed the same IP.
-- The cloud provider's own monitoring agent reading sensitive files. Expected, allowlisted by name, and I'm fine with that one because it's a known agent on my own box.
+![The terminal UI and the web dashboard](./frame-41.8.png)
 
-The Sentry one also taught me that allowlisting outbound traffic by IP is a losing game. On 27 November all 14 outbound alerts were `curl` going to GitHub, which had moved to an IP that wasn't on my list anymore. Hostname or process based rules are the next thing on my list.
+MiLog also keeps historical metrics and flags values far outside their usual range with a σ-based anomaly check, and `milog doctor` reports which optional pieces (sqlite3, GeoIP, webhook, systemd units) are set up.
 
-## Lessons
+## Use cases
 
-- Every alert you scroll past makes the next one easier to ignore. If something alerts every day and you never act on it, it's a bug in the monitor, not a security event.
-- Watch for things the monitor drops, not just things it sends. 4,926 lost alerts and zero warnings is worse than no monitor, because you think you're covered.
-- Re-baseline after every change you make on purpose. Otherwise your own work shows up as an intrusion forever.
-- A monitor has to know about itself. If it can't tell its own reads from someone else's, it will either alert on itself or allowlist itself by name, and both are bad.
-- Don't trust process names. Check where the process runs and what binary it is.
-- Host config has to survive updates. My allowlists used to live inside the systemd unit, and reinstalling the unit after an update wiped them, which happened to me once already. They now live in `/etc/milog/probe.env`, and updates don't touch that file.
+- A scanner walks your site looking for `.env` and `../../etc/passwd`. You get one exploit alert per app and category with the source IP, not one per request.
+- An upstream starts failing and nginx returns 500s for ten minutes. You get one `5xx spike` alert, and another only if it's still happening after the cooldown.
+- Someone gets code execution through a web app. The probe reports the nginx or php-fpm worker starting `bash`, even if nothing is written to a log.
+- A new key shows up in `authorized_keys`, a new systemd timer appears, or a new port starts listening. You get one alert naming what changed, and a `Resolved:` alert once you accept or remove it.
 
-## Try it
+## Install and update
 
-It's MIT licensed and runs on Linux with bash 4+. The eBPF probe is optional, and `milog probe install-service` checks that it can actually load on your kernel before installing anything.
+MiLog is MIT licensed and runs on Linux with bash 4+.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/chud-lori/milog/main/install.sh | sudo bash
 ```
 
-If you'd rather read before you pipe to bash (fair), `install.sh` is plain bash and it exits on anything that isn't Linux. The [project page](https://chud-lori.github.io/milog/) is also the command reference, and it has a short video of what the alerts look like. Code is on [GitHub](https://github.com/chud-lori/milog). If it alerts on something dumb on your server, open an issue. I've clearly been there.
+`install.sh` is plain bash and exits on any OS other than Linux before installing anything, so it's easy to read first. After that, `sudo milog update` installs the latest release. The probe's host-specific allowlists live in `/etc/milog/probe.env`, which updates and reinstalls never overwrite.
+
+The [project page](https://chud-lori.github.io/milog/) doubles as the command reference and has a short video of the alerts in action. The code is on [GitHub](https://github.com/chud-lori/milog).
