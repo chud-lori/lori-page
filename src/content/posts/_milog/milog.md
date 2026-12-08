@@ -63,7 +63,7 @@ The probe doesn't need kernel BTF. Its programs use fixed tracepoint offsets and
 
 All three layers go through the same pipeline, and that's where most of the work in MiLog actually is. A monitor that sends too much gets muted, and then it's not a monitor anymore.
 
-Every rule key has a cooldown (`ALERT_COOLDOWN`, default 300 s), so a minute-long 5xx storm is one alert instead of sixty. On top of that, a cross-rule fingerprint on `(ip, path)` stops one scanner request from firing both the exploit rule and the probe rule.
+Every rule key has a cooldown (`ALERT_COOLDOWN`, default 300 s), so a minute-long 5xx storm is one alert instead of sixty. On top of that, a cross-rule fingerprint on `(app, ip, path)` stops one scanner request from firing both the exploit rule and the probe rule.
 
 Audit drift is different from a log event because it stays true until someone deals with it. So each audit finding is tracked as a condition. It alerts once when it opens, again only if it changes or once per `ALERT_REMINDER_INTERVAL` (24 h by default), and once more as `Resolved:` when the check stops finding it. Without this, an hourly check would announce the same drift every hour.
 
