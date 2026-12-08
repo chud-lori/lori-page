@@ -22,13 +22,21 @@ Most monitoring stacks are built for fleets: an agent on every host, a collector
 
 ## Three layers
 
+All screenshots below are real milog output from a test container, run against a generated nginx log with example IPs.
+
 ### Logs
 
 The log layer reads nginx access logs, and also journald, docker, or any plain text file. From nginx combined-format logs it counts requests per minute, 4xx and 5xx rates, slow requests and p95 latency per path. It also matches known exploit patterns: path traversal, `.env` probing, `wp-login.php` scanners, and similar.
 
-![An exploit line in the log becoming a Discord alert](./frame-17.5.png)
-
 A 5xx spike fires when the last minute crosses `THRESH_5XX_WARN` (default 5). An exploit match fires per app and category, for example `exploit:shop:traversal`.
+
+`milog suspects` ranks client IPs by how much they look like a scanner: lots of 4xx, many distinct paths, known scanner patterns.
+
+![milog suspects ranking IPs on a sample log](./suspects.png)
+
+`milog attacker <ip>` then gives the full picture for one address: hits per app, top paths, user agents, and what kind of attack the requests look like.
+
+![milog attacker on one of the scanner IPs](./attacker.png)
 
 ### Host
 
@@ -43,11 +51,11 @@ The host layer runs periodic audits that don't need any logs at all:
 
 Each scanner keeps a baseline and reports drift from it. When the drift is in `authorized_keys`, the alert lists the fingerprints of keys that were added or removed instead of only saying the hash changed, so you can tell your own deploy key from someone else's without logging in.
 
+![FIM drift after editing nginx.conf and adding a key, then the accept list](./audit-fim.png)
+
 ### Kernel
 
 `milog-probe` is an optional sidecar written in Go with eight eBPF programs: process exec, outbound TCP connects, opens of sensitive files, ptrace, kernel module loads, TCP retransmits, per-process syscall rate, and BPF program loads. This is the layer that sees what never reaches a log file, like an nginx worker starting a shell.
-
-![The probe catching an nginx worker starting bash](./frame-34.5.png)
 
 The probe doesn't need kernel BTF. Its programs use fixed tracepoint offsets and read parent process details from `/proc`. `milog probe install-service` loads every program once before writing the systemd unit, so it won't install a unit that would only crash-loop on an unsupported kernel.
 
@@ -56,8 +64,6 @@ The probe doesn't need kernel BTF. Its programs use fixed tracepoint offsets and
 All three layers go through the same pipeline, and that's where most of the work in MiLog actually is. A monitor that sends too much gets muted, and then it's not a monitor anymore.
 
 Every rule key has a cooldown (`ALERT_COOLDOWN`, default 300 s), so a minute-long 5xx storm is one alert instead of sixty. On top of that, a cross-rule fingerprint on `(ip, path)` stops one scanner request from firing both the exploit rule and the probe rule.
-
-![A 5xx storm collapsing into one alert](./frame-26.5.png)
 
 Audit drift is different from a log event because it stays true until someone deals with it. So each audit finding is tracked as a condition. It alerts once when it opens, again only if it changes or once per `ALERT_REMINDER_INTERVAL` (24 h by default), and once more as `Resolved:` when the check stops finding it. Without this, an hourly check would announce the same drift every hour.
 
@@ -98,7 +104,7 @@ On cgroup v2, that ID is the inode number of the cgroup directory, so userspace 
 
 Alerts are the main interface, but there are two ways to look at a server directly. `milog tui` is a terminal dashboard with per-app request rates, status classes and drill-downs. `milog-web` is a small read-only web UI with a live tail over server-sent events, bound to `127.0.0.1:8765` by default.
 
-![The terminal UI and the web dashboard](./frame-41.8.png)
+![The milog web dashboard on a sample log](./web.png)
 
 MiLog also keeps historical metrics and flags values far outside their usual range with a σ-based anomaly check, and `milog doctor` reports which optional pieces (sqlite3, GeoIP, webhook, systemd units) are set up.
 
